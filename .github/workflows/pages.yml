@@ -1,0 +1,43 @@
+name: pages
+
+# Publishes the demo to GitHub Pages — a PUBLIC, indexed URL. Opt-in, so it
+# never runs (and never publishes) until you decide to. To enable:
+#   1. Settings > Pages: set Source = "GitHub Actions".
+#   2. Settings > Secrets and variables > Actions > Variables:
+#        variable PAGES_ENABLED = true
+# Until the variable is set, the job is skipped on every run.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: ${{ vars.PAGES_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build demo into site root
+        working-directory: web
+        run: |
+          cargo build --release --target wasm32-unknown-unknown
+          python3 build.py
+          mkdir -p "$GITHUB_WORKSPACE/_site"
+          cp demo.html "$GITHUB_WORKSPACE/_site/index.html"
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deploy
+        uses: actions/deploy-pages@v4
