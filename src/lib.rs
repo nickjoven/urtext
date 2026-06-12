@@ -36,6 +36,9 @@
 
 use unicode_normalization::UnicodeNormalization;
 
+mod rat;
+pub use rat::{Rat, RatError};
+
 /// Errors from byte-level entry points.
 #[derive(Debug)]
 pub enum Error {
@@ -936,6 +939,34 @@ fn boundary_after(chars: &[char], at: usize) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// F2 → F3 handoff (COURSE.md Unit 3). Lifting a `Number` region to an exact
+// rational is a new translation linked by lineage, not an edit: it reads the
+// region's `text` and yields a `Rat` alongside, leaving the F2 spelling intact.
+// ---------------------------------------------------------------------------
+
+/// Lift a `Number` region to its exact F3 rational.
+///
+/// Returns `None` when the region is not a `Number` (e.g. `Quantity` — units
+/// are a separate F3 unit, out of scope here), when the number is marked
+/// approximate (a leading `~`/`≈`, which carries declared imprecision and does
+/// not bind as an exact value), or when the text is not an exact-rational form
+/// or overflows `i128`. Integers, decimals, scientific notation, and ratios all
+/// lift; the exactness comes from `Rat::parse` (no float is constructed).
+///
+/// Does not mutate the region: the F2 `text` (the as-written spelling) stays;
+/// the `Rat` is the additional F3 artifact.
+pub fn to_rational(region: &Region) -> Option<Rat> {
+    if region.kind != RegionKind::Number {
+        return None;
+    }
+    let text = region.text.as_str();
+    if text.starts_with('~') || text.starts_with('≈') {
+        return None;
+    }
+    Rat::parse(text).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1213,6 +1244,61 @@ mod tests {
     #[test]
     fn regions_does_not_panic_on_empty() {
         assert!(regions("").is_empty());
+    }
+
+    // --- F2 → F3 handoff (Unit 3): Number regions lift to exact Rats ---
+
+    #[test]
+    fn f3_lifts_number_region_to_reduced_rational() {
+        let rs = regions("the ratio 26/38 appears\n");
+        let n = first_of(&rs, RegionKind::Number);
+        let r = to_rational(n).expect("lifts");
+        // F2 text is the as-written spelling, unreduced.
+        assert_eq!(n.text, "26/38");
+        // F3 Rat is reduced.
+        assert_eq!(r.reduced_string(), "13/19");
+    }
+
+    #[test]
+    fn f3_lift_does_not_mutate_f2_text() {
+        let rs = regions("value 24/40 here\n");
+        let n = first_of(&rs, RegionKind::Number);
+        let before = n.text.clone();
+        let _ = to_rational(n);
+        assert_eq!(n.text, before);
+        assert_eq!(n.text, "24/40");
+    }
+
+    #[test]
+    fn f3_lifts_decimal_and_scientific_exactly() {
+        let rs = regions("values 0.6842 and 2.06e-5 here\n");
+        let nums: Vec<&Region> =
+            rs.iter().filter(|r| r.kind == RegionKind::Number).collect();
+        assert_eq!(to_rational(nums[0]).unwrap().reduced_string(), "3421/5000");
+        assert_eq!(to_rational(nums[1]).unwrap().reduced_string(), "103/5000000");
+    }
+
+    #[test]
+    fn f3_lifts_bare_integer() {
+        let rs = regions("there are 246 of them\n");
+        let n = first_of(&rs, RegionKind::Number);
+        assert_eq!(to_rational(n).unwrap().reduced_string(), "246/1");
+    }
+
+    #[test]
+    fn f3_does_not_lift_quantity() {
+        // Units are a separate F3 unit; a Quantity does not rationalize here.
+        let rs = regions("the 246 GeV scale\n");
+        let q = first_of(&rs, RegionKind::Quantity);
+        assert_eq!(to_rational(q), None);
+    }
+
+    #[test]
+    fn f3_does_not_lift_approximate_number() {
+        let rs = regions("about ~22 things\n");
+        let n = first_of(&rs, RegionKind::Number);
+        assert_eq!(n.text, "~22");
+        assert_eq!(to_rational(n), None);
     }
 
     /// The golden vector: this exact output is the cross-version contract.
