@@ -479,6 +479,463 @@ fn list_marker(line: &str) -> Option<(usize, String, &str)> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// Region typing (COURSE.md Unit 1) + F2 syntactic numerics/units (Unit 2).
+//
+// Additive analysis layered alongside `normalize`. `regions` does not change
+// canonical bytes: it normalizes first, then parses the canonical text into
+// typed regions, each labelled with the floor it reached.
+// ---------------------------------------------------------------------------
+
+/// The degree of mechanical commitment a region's canonical form carries.
+///
+/// - `F0` verbatim: unrecognized content; same bytes, nothing more.
+/// - `F1` prose: N1–N9 collapsed; same prose modulo formatting.
+/// - `F2` syntactic: notation tokenized and rendered canonically (numbers,
+///   units) without evaluation; same expression as written.
+///
+/// Higher floors (F3 domain-canonical, F4 certificate-ready) are not produced
+/// by this crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Floor {
+    F0,
+    F1,
+    F2,
+}
+
+/// The structural kind of a region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionKind {
+    /// YAML frontmatter block. Verbatim (F0).
+    Frontmatter,
+    /// ATX heading line. F1.
+    Heading,
+    /// Paragraph prose between numeric/quantity spans. F1.
+    Prose,
+    /// One list item (marker + reflowed text). F1.
+    ListItem,
+    /// Blockquote block. Verbatim (F0).
+    Blockquote,
+    /// Pipe-table block. Verbatim (F0).
+    Table,
+    /// Fenced code block, fences included. Verbatim (F0).
+    FencedCode,
+    /// Indented (4-space / tab) code block. Verbatim (F0).
+    IndentedCode,
+    /// `$$ … $$` display-math block. Verbatim (F0).
+    MathDisplay,
+    /// `$ … $` inline-math span. Verbatim (F0).
+    MathInline,
+    /// A bare number: integer, decimal, ratio, or scientific. F2.
+    Number,
+    /// A number immediately followed by a recognized unit. F2.
+    Quantity,
+    /// A `---` thematic break. F1.
+    ThematicBreak,
+}
+
+/// A typed slice of a document with the floor its canonicalization reached.
+///
+/// `text` holds the canonical form at the region's floor: for F0/F1 regions it
+/// is the verbatim/prose canonical text; for F2 `Number`/`Quantity` regions it
+/// is the syntactically canonical rendering of the token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Region {
+    pub kind: RegionKind,
+    pub floor: Floor,
+    pub text: String,
+}
+
+/// Parse a document into typed regions, each labelled with its floor.
+///
+/// Runs `normalize` first so the parser operates on one representation, then
+/// re-parses the canonical text block by block. Block kinds reuse the same
+/// detectors as `normalize`. Within prose-floor blocks (`Prose`, `Heading`,
+/// `ListItem`) numeric and unit-bearing spans are split out as F2 `Number` /
+/// `Quantity` regions; surrounding text stays `Prose` at F1.
+///
+/// Does not change canonical bytes: concatenating region texts is not promised
+/// to reproduce `normalize`'s output (F2 tokens may be respelled, prose is
+/// split). The byte contract lives in `normalize`.
+pub fn regions(input: &str) -> Vec<Region> {
+    let canonical = normalize(input);
+    let lines: Vec<&str> = canonical.lines().collect();
+    let mut out: Vec<Region> = Vec::new();
+    let mut i = 0;
+
+    // Frontmatter: only at line 0, only if closed.
+    if lines.first() == Some(&"---") {
+        if let Some(end) = lines[1..]
+            .iter()
+            .position(|l| matches!(*l, "---" | "..."))
+        {
+            let block = lines[..=end + 1].join("\n");
+            out.push(Region { kind: RegionKind::Frontmatter, floor: Floor::F0, text: block });
+            i = end + 2;
+        }
+    }
+
+    while i < lines.len() {
+        let line = lines[i];
+        if line.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        // Fenced code: verbatim through the close fence.
+        if let Some((_, ch, len, _)) = fence_open(line) {
+            let mut j = i + 1;
+            while j < lines.len() && !fence_close(lines[j], ch, len) {
+                j += 1;
+            }
+            let last = (j + 1).min(lines.len());
+            let block = lines[i..last].join("\n");
+            out.push(Region { kind: RegionKind::FencedCode, floor: Floor::F0, text: block });
+            i = last;
+            continue;
+        }
+
+        // $$ display math: verbatim through the close.
+        if line.trim_start().starts_with("$$") {
+            let body = line.trim_start();
+            let one_line = body.len() > 2 && body[2..].contains("$$");
+            let mut j = i;
+            if !one_line {
+                j = i + 1;
+                while j < lines.len() {
+                    if lines[j].trim_end().ends_with("$$") {
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            let last = (j + 1).min(lines.len());
+            let block = lines[i..last].join("\n");
+            out.push(Region { kind: RegionKind::MathDisplay, floor: Floor::F0, text: block });
+            i = last;
+            continue;
+        }
+
+        // Indented code.
+        if is_indented_code(line) {
+            let mut j = i;
+            while j < lines.len() && (lines[j].is_empty() || is_indented_code(lines[j])) {
+                j += 1;
+            }
+            // Trim trailing blanks pulled into the run.
+            while j > i + 1 && lines[j - 1].is_empty() {
+                j -= 1;
+            }
+            let block = lines[i..j].join("\n");
+            out.push(Region { kind: RegionKind::IndentedCode, floor: Floor::F0, text: block });
+            i = j;
+            continue;
+        }
+
+        // ATX heading.
+        if let Some((level, text)) = atx_heading(line) {
+            let head = format!("{} {}", "#".repeat(level), text);
+            out.push(Region { kind: RegionKind::Heading, floor: Floor::F1, text: head });
+            scan_prose(&mut out, text);
+            i += 1;
+            continue;
+        }
+
+        // Thematic break.
+        if line == "---" {
+            out.push(Region { kind: RegionKind::ThematicBreak, floor: Floor::F1, text: "---".into() });
+            i += 1;
+            continue;
+        }
+
+        // Table.
+        if line.trim_start().starts_with('|') {
+            let mut j = i;
+            while j < lines.len() && lines[j].trim_start().starts_with('|') {
+                j += 1;
+            }
+            let block = lines[i..j].join("\n");
+            out.push(Region { kind: RegionKind::Table, floor: Floor::F0, text: block });
+            i = j;
+            continue;
+        }
+
+        // Blockquote.
+        if line.trim_start().starts_with('>') {
+            let mut j = i;
+            while j < lines.len() && lines[j].trim_start().starts_with('>') {
+                j += 1;
+            }
+            let block = lines[i..j].join("\n");
+            out.push(Region { kind: RegionKind::Blockquote, floor: Floor::F0, text: block });
+            i = j;
+            continue;
+        }
+
+        // List item (single canonical line; hard breaks keep it on one block).
+        if let Some((_, marker, rest)) = list_marker(line) {
+            let item = format!("{} {}", marker, rest);
+            out.push(Region { kind: RegionKind::ListItem, floor: Floor::F1, text: item });
+            scan_prose(&mut out, rest);
+            i += 1;
+            continue;
+        }
+
+        // Paragraph: gather canonical lines until a blank or a block boundary.
+        let mut j = i;
+        while j < lines.len() {
+            let l = lines[j];
+            if l.is_empty()
+                || fence_open(l).is_some()
+                || l.trim_start().starts_with("$$")
+                || atx_heading(l).is_some()
+                || l == "---"
+                || l.trim_start().starts_with('|')
+                || l.trim_start().starts_with('>')
+                || list_marker(l).is_some()
+                || is_indented_code(l)
+            {
+                break;
+            }
+            j += 1;
+        }
+        let para = lines[i..j].join("\n");
+        scan_prose(&mut out, &para);
+        i = j;
+    }
+
+    out
+}
+
+/// Split prose text into `Prose` (F1) regions interleaved with the F2
+/// `Number` / `Quantity` / `MathInline` regions found inside it.
+fn scan_prose(out: &mut Vec<Region>, text: &str) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut pos = 0;
+    let mut prose_start = 0;
+
+    let flush = |out: &mut Vec<Region>, chars: &[char], from: usize, to: usize| {
+        if to > from {
+            let s: String = chars[from..to].iter().collect();
+            if !s.trim().is_empty() {
+                out.push(Region { kind: RegionKind::Prose, floor: Floor::F1, text: s });
+            }
+        }
+    };
+
+    while pos < chars.len() {
+        // Skip inline code spans verbatim — their interior is content.
+        if chars[pos] == '`' {
+            let open = run_len(&chars, pos, '`');
+            if let Some(close) = find_run(&chars, pos + open, '`', open) {
+                pos = close + open;
+                continue;
+            }
+        }
+        // Inline math `$ … $`: verbatim F2-opaque region (MathInline, F0).
+        if chars[pos] == '$' && run_len(&chars, pos, '$') == 1 {
+            if let Some(close) = find_inline_math_close(&chars, pos + 1) {
+                flush(out, &chars, prose_start, pos);
+                let s: String = chars[pos..=close].iter().collect();
+                out.push(Region { kind: RegionKind::MathInline, floor: Floor::F0, text: s });
+                pos = close + 1;
+                prose_start = pos;
+                continue;
+            }
+        }
+
+        // A numeric token must start at a token boundary.
+        if is_numeric_start(&chars, pos) {
+            if let Some((end, region)) = parse_numeric(&chars, pos) {
+                flush(out, &chars, prose_start, pos);
+                out.push(region);
+                pos = end;
+                prose_start = pos;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    flush(out, &chars, prose_start, chars.len());
+}
+
+/// Closing `$` of an inline-math span at or after `from`, if any (same line).
+fn find_inline_math_close(chars: &[char], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i < chars.len() {
+        if chars[i] == '$' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// True if a numeric token may begin at `at`: a digit (or leading `~`/`-`/`+`
+/// sign or `≈` immediately before a digit), and the preceding char is a token
+/// boundary — not an identifier char, so `q_2`, `b_1`, `F_n`, `Z_6` are
+/// excluded (those are symbols, not numbers).
+fn is_numeric_start(chars: &[char], at: usize) -> bool {
+    // Preceding char must not bind the digit into an identifier.
+    if at > 0 {
+        let p = chars[at - 1];
+        if p.is_alphanumeric() || p == '_' {
+            return false;
+        }
+    }
+    let c = chars[at];
+    if c.is_ascii_digit() {
+        return true;
+    }
+    // Leading approx/sign prefixes count only if a digit follows.
+    if matches!(c, '~' | '≈') {
+        return chars.get(at + 1).is_some_and(|d| d.is_ascii_digit())
+            || (matches!(chars.get(at + 1), Some('-') | Some('+'))
+                && chars.get(at + 2).is_some_and(|d| d.is_ascii_digit()));
+    }
+    false
+}
+
+/// Parse a numeric token starting at `start`. Returns the end index (exclusive)
+/// and the F2 region. Recognizes: optional `~`/`≈` approximation marker,
+/// optional sign, integer/decimal mantissa, optional scientific exponent
+/// (`e`/`E`), and an optional `/` ratio of two such numbers. After the number,
+/// an optional recognized unit promotes the region to `Quantity`.
+fn parse_numeric(chars: &[char], start: usize) -> Option<(usize, Region)> {
+    let mut i = start;
+    let mut approx = false;
+    if matches!(chars.get(i), Some('~') | Some('≈')) {
+        approx = true;
+        i += 1;
+    }
+    let (num_end, num) = parse_number_body(chars, i)?;
+    i = num_end;
+
+    // Ratio: `a/b` with no surrounding spaces, both numeric.
+    let mut rendered = num;
+    if chars.get(i) == Some(&'/') {
+        if let Some((den_end, den)) = parse_number_body(chars, i + 1) {
+            rendered = format!("{}/{}", rendered, den);
+            i = den_end;
+        }
+    }
+
+    // Optional unit: at most one space, then a recognized unit token.
+    let after_num = i;
+    let mut had_space = false;
+    if chars.get(i) == Some(&' ') {
+        had_space = true;
+        i += 1;
+    }
+    if let Some((unit_end, unit)) = parse_unit(chars, i) {
+        let body = if approx { format!("~{}", rendered) } else { rendered };
+        let text = format!("{} {}", body, unit);
+        return Some((unit_end, Region { kind: RegionKind::Quantity, floor: Floor::F2, text }));
+    }
+    // No unit: roll back any consumed space.
+    if had_space {
+        i = after_num;
+    }
+
+    let text = if approx { format!("~{}", rendered) } else { rendered };
+    Some((i, Region { kind: RegionKind::Number, floor: Floor::F2, text }))
+}
+
+/// Parse a single number body (no sign-as-approx, no ratio): optional sign,
+/// digits, optional `.` fraction, optional `e`/`E` exponent. Returns the end
+/// index and the canonical spelling (lowercase `e`, sign kept). Requires at
+/// least one digit. Rejects a trailing bare `.` (sentence period).
+fn parse_number_body(chars: &[char], start: usize) -> Option<(usize, String)> {
+    let mut i = start;
+    let mut s = String::new();
+    if matches!(chars.get(i), Some('-') | Some('+')) {
+        s.push(chars[i]);
+        i += 1;
+    }
+    let int_start = i;
+    while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+        s.push(chars[i]);
+        i += 1;
+    }
+    let had_int = i > int_start;
+    // Fraction.
+    if chars.get(i) == Some(&'.') && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+        s.push('.');
+        i += 1;
+        while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            s.push(chars[i]);
+            i += 1;
+        }
+    } else if !had_int {
+        return None;
+    }
+    // Exponent.
+    if matches!(chars.get(i), Some('e') | Some('E')) {
+        let mut k = i + 1;
+        let mut exp = String::from("e");
+        if matches!(chars.get(k), Some('-') | Some('+')) {
+            exp.push(chars[k]);
+            k += 1;
+        }
+        let exp_digits = k;
+        while chars.get(k).is_some_and(|c| c.is_ascii_digit()) {
+            exp.push(chars[k]);
+            k += 1;
+        }
+        if k > exp_digits {
+            s.push_str(&exp);
+            i = k;
+        }
+    }
+    Some((i, s))
+}
+
+/// Recognized unit tokens. Conservative: a fixed allowlist of SI/particle-
+/// physics units and spelled-out per-fraction phrases seen in the corpus.
+/// Returns the end index and the verbatim unit spelling. A unit must end at a
+/// token boundary (not run into a following identifier char).
+fn parse_unit(chars: &[char], start: usize) -> Option<(usize, String)> {
+    // Multi-word spelled units first (longest match).
+    const PHRASES: &[&str] = &["parts per billion", "parts per million", "parts per trillion"];
+    let tail: String = chars[start..].iter().collect();
+    for p in PHRASES {
+        if tail.starts_with(p) && boundary_after(chars, start + p.chars().count()) {
+            return Some((start + p.chars().count(), (*p).to_string()));
+        }
+    }
+    // Single-token units. Order does not matter; match is anchored + bounded.
+    const UNITS: &[&str] = &[
+        "σ", "ppb", "ppm", "ppt",
+        "GeV", "MeV", "keV", "eV", "TeV",
+        "GHz", "MHz", "kHz", "Hz",
+        "km", "cm", "mm", "nm", "μm", "pm", "m",
+        "kg", "mg", "μg", "ng", "g",
+        "ms", "μs", "ns", "ps", "s",
+        "K", "rad", "sr", "mol", "cd",
+    ];
+    // Greedy by length to prefer `GeV` over `eV`, `km` over `m`, etc.
+    let mut best: Option<(usize, String)> = None;
+    for u in UNITS {
+        let ulen = u.chars().count();
+        let cand: String = chars[start..].iter().take(ulen).collect();
+        if &cand == u && boundary_after(chars, start + ulen) {
+            if best.as_ref().is_none_or(|(_, b)| ulen > b.chars().count()) {
+                best = Some((start + ulen, (*u).to_string()));
+            }
+        }
+    }
+    best
+}
+
+/// True if index `at` is a token boundary: end of input, or a char that does
+/// not continue a unit/identifier (so `m` in `metre` is not matched as `m`).
+fn boundary_after(chars: &[char], at: usize) -> bool {
+    match chars.get(at) {
+        None => true,
+        Some(c) => !(c.is_alphanumeric() || *c == '_'),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,6 +1044,175 @@ mod tests {
         // Not a test of behavior — of the signature. The only input is content.
         let f: fn(&str) -> String = normalize;
         let _ = f;
+    }
+
+    // --- Region typing (Unit 1) + F2 numerics/units (Unit 2) ---
+
+    fn kinds(rs: &[Region]) -> Vec<RegionKind> {
+        rs.iter().map(|r| r.kind).collect()
+    }
+
+    fn first_of(rs: &[Region], k: RegionKind) -> &Region {
+        rs.iter().find(|r| r.kind == k).expect("kind present")
+    }
+
+    #[test]
+    fn region_math_display_is_verbatim_f0() {
+        let rs = regions("before\n\n$$\n\\sum_i x_i\n$$\n\nafter\n");
+        let m = first_of(&rs, RegionKind::MathDisplay);
+        assert_eq!(m.floor, Floor::F0);
+        assert_eq!(m.text, "$$\n\\sum_i x_i\n$$");
+    }
+
+    #[test]
+    fn region_fenced_code_is_verbatim_f0() {
+        let rs = regions("```rust\nlet x  =  1;\n```\n");
+        let c = first_of(&rs, RegionKind::FencedCode);
+        assert_eq!(c.floor, Floor::F0);
+        assert_eq!(c.text, "```rust\nlet x  =  1;\n```");
+    }
+
+    #[test]
+    fn region_indented_code_is_verbatim_f0() {
+        let rs = regions("para\n\n    K = 0.86  (fit)\n\nafter\n");
+        let c = first_of(&rs, RegionKind::IndentedCode);
+        assert_eq!(c.floor, Floor::F0);
+        assert_eq!(c.text, "    K = 0.86  (fit)");
+    }
+
+    #[test]
+    fn region_frontmatter_table_blockquote_f0() {
+        let rs = regions("---\nk: v\n---\n\n| a | b |\n|---|---|\n\n> q\n> r\n");
+        assert_eq!(first_of(&rs, RegionKind::Frontmatter).floor, Floor::F0);
+        assert_eq!(first_of(&rs, RegionKind::Frontmatter).text, "---\nk: v\n---");
+        assert_eq!(first_of(&rs, RegionKind::Table).floor, Floor::F0);
+        assert_eq!(first_of(&rs, RegionKind::Blockquote).text, "> q\n> r");
+    }
+
+    #[test]
+    fn region_heading_is_f1() {
+        let rs = regions("# Title text\n");
+        let h = first_of(&rs, RegionKind::Heading);
+        assert_eq!(h.floor, Floor::F1);
+        assert_eq!(h.text, "# Title text");
+    }
+
+    #[test]
+    fn region_prose_is_f1() {
+        let rs = regions("just some prose with no numerals\n");
+        assert_eq!(kinds(&rs), vec![RegionKind::Prose]);
+        assert_eq!(rs[0].floor, Floor::F1);
+    }
+
+    #[test]
+    fn region_thematic_break_is_f1() {
+        let rs = regions("a\n\n---\n\nb\n");
+        let t = first_of(&rs, RegionKind::ThematicBreak);
+        assert_eq!(t.floor, Floor::F1);
+        assert_eq!(t.text, "---");
+    }
+
+    #[test]
+    fn f2_integer_decimal_scientific_numbers() {
+        let rs = regions("values 246 and 0.594 and 2.06e-5 here\n");
+        let nums: Vec<&str> = rs
+            .iter()
+            .filter(|r| r.kind == RegionKind::Number)
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(nums, vec!["246", "0.594", "2.06e-5"]);
+        assert!(rs.iter().filter(|r| r.kind == RegionKind::Number).all(|r| r.floor == Floor::F2));
+    }
+
+    #[test]
+    fn f2_ratio_number_not_reduced() {
+        let rs = regions("the ratio 13/19 appears\n");
+        let n = first_of(&rs, RegionKind::Number);
+        assert_eq!(n.kind, RegionKind::Number);
+        assert_eq!(n.floor, Floor::F2);
+        // F2 canonicalizes spelling only; it does not reduce.
+        assert_eq!(n.text, "13/19");
+    }
+
+    #[test]
+    fn f2_scientific_exponent_canonical_lowercase_e() {
+        let rs = regions("about 2.06E-5 total\n");
+        assert_eq!(first_of(&rs, RegionKind::Number).text, "2.06e-5");
+    }
+
+    #[test]
+    fn f2_quantity_sigma_with_space() {
+        let rs = regions("consistent at 0.594 σ here\n");
+        let q = first_of(&rs, RegionKind::Quantity);
+        assert_eq!(q.floor, Floor::F2);
+        assert_eq!(q.text, "0.594 σ");
+    }
+
+    #[test]
+    fn f2_quantity_sigma_spacing_canonicalized() {
+        // No space in source → one space in canonical form.
+        let rs = regions("at 7.7σ tension\n");
+        let q = first_of(&rs, RegionKind::Quantity);
+        assert_eq!(q.text, "7.7 σ");
+    }
+
+    #[test]
+    fn f2_quantity_approx_and_spelled_unit() {
+        let rs = regions("precision of ~22 parts per billion inherited\n");
+        let q = first_of(&rs, RegionKind::Quantity);
+        assert_eq!(q.text, "~22 parts per billion");
+    }
+
+    #[test]
+    fn f2_quantity_gev_preferred_over_ev() {
+        let rs = regions("the 246 GeV scale and 246.22 GeV\n");
+        let qs: Vec<&str> = rs
+            .iter()
+            .filter(|r| r.kind == RegionKind::Quantity)
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(qs, vec!["246 GeV", "246.22 GeV"]);
+    }
+
+    #[test]
+    fn f2_does_not_treat_symbol_subscripts_as_numbers() {
+        // q_2, b_1, Z_6, F_n: identifiers, not numeric tokens.
+        let rs = regions("the symbol q_2 and b_1 and Z_6 are primitives\n");
+        assert!(rs.iter().all(|r| r.kind != RegionKind::Number && r.kind != RegionKind::Quantity));
+    }
+
+    #[test]
+    fn f2_sentence_period_not_swallowed() {
+        let rs = regions("there are 4 phases.\n");
+        let n = first_of(&rs, RegionKind::Number);
+        assert_eq!(n.text, "4");
+    }
+
+    #[test]
+    fn f2_number_inside_inline_code_is_not_extracted() {
+        let rs = regions("the value `m_2/m_1 = 13/19` holds\n");
+        // No Number/Quantity: the span is opaque content.
+        assert!(rs.iter().all(|r| r.kind != RegionKind::Number && r.kind != RegionKind::Quantity));
+    }
+
+    #[test]
+    fn f2_inline_math_is_verbatim_f0() {
+        let rs = regions("inline $x = 1/8$ math\n");
+        let m = first_of(&rs, RegionKind::MathInline);
+        assert_eq!(m.floor, Floor::F0);
+        assert_eq!(m.text, "$x = 1/8$");
+    }
+
+    #[test]
+    fn f2_numbers_in_list_item() {
+        let rs = regions("- step value 0.594 σ\n");
+        assert!(rs.iter().any(|r| r.kind == RegionKind::ListItem));
+        assert_eq!(first_of(&rs, RegionKind::Quantity).text, "0.594 σ");
+    }
+
+    #[test]
+    fn regions_does_not_panic_on_empty() {
+        assert!(regions("").is_empty());
     }
 
     /// The golden vector: this exact output is the cross-version contract.
