@@ -1,0 +1,19 @@
+[package]
+name = "urtext-web"
+version = "0.1.0"
+edition = "2021"
+description = "WASM wrapper exposing the real urtext Rat / normalize / regions to a browser demo."
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+urtext = { path = ".." }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
