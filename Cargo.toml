@@ -1,0 +1,13 @@
+[package]
+name = "urtext"
+version = "0.1.0"
+edition = "2021"
+description = "Canonical content form for prose documents: content in, bytes out. No metadata, no hashing, no interpretation."
+license = "MIT"
+
+[dependencies]
+unicode-normalization = "0.1"
+
+[[bin]]
+name = "urtext"
+path = "src/bin/urtext.rs"
