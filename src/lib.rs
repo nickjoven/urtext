@@ -508,6 +508,7 @@ fn list_marker(line: &str) -> Option<(usize, String, &str)> {
 /// Higher floors (F3 domain-canonical, F4 certificate-ready) are not produced
 /// by this crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Floor {
     F0,
     F1,
@@ -516,6 +517,7 @@ pub enum Floor {
 
 /// The structural kind of a region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RegionKind {
     /// YAML frontmatter block. Verbatim (F0).
     Frontmatter,
@@ -551,6 +553,7 @@ pub enum RegionKind {
 /// is the verbatim/prose canonical text; for F2 `Number`/`Quantity` regions it
 /// is the syntactically canonical rendering of the token.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Region {
     pub kind: RegionKind,
     pub floor: Floor,
