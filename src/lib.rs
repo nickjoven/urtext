@@ -560,6 +560,50 @@ pub struct Region {
     pub text: String,
 }
 
+/// Caller-supplied knobs for region typing.
+///
+/// The default `regions(input)` uses [`Config::default`] — the built-in
+/// F2 unit allowlist, no extensions. A domain-specific corpus that needs extra
+/// unit tokens (`kJ`, `Bq`, `au`, `M_sun`, ...) constructs its own `Config`
+/// and calls [`regions_with`]. Extensions add to the built-in set; they cannot
+/// remove or override it, so a document canonicalized under any `Config` is a
+/// *super*set of what the default recognizes — the default's F2 tokens still
+/// parse identically.
+#[derive(Debug, Clone, Default)]
+pub struct Config {
+    extra_units: Vec<String>,
+}
+
+impl Config {
+    /// A config with no extensions — identical behavior to [`regions`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add one unit token to the F2 allowlist. Must be a single unbroken token
+    /// (no internal whitespace); token-boundary rules are the same as the
+    /// built-in units. Duplicates and re-declaring a built-in are harmless.
+    pub fn with_extra_unit(mut self, unit: impl Into<String>) -> Self {
+        self.extra_units.push(unit.into());
+        self
+    }
+
+    /// Add several unit tokens at once. See [`with_extra_unit`](Self::with_extra_unit).
+    pub fn with_extra_units<I, S>(mut self, units: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.extra_units.extend(units.into_iter().map(Into::into));
+        self
+    }
+
+    /// Read-only view of the caller-supplied unit tokens.
+    pub fn extra_units(&self) -> &[String] {
+        &self.extra_units
+    }
+}
+
 /// Parse a document into typed regions, each labelled with its floor.
 ///
 /// Runs `normalize` first so the parser operates on one representation, then
@@ -572,6 +616,17 @@ pub struct Region {
 /// to reproduce `normalize`'s output (F2 tokens may be respelled, prose is
 /// split). The byte contract lives in `normalize`.
 pub fn regions(input: &str) -> Vec<Region> {
+    regions_with(input, &Config::default())
+}
+
+/// Parse a document into typed regions using a caller-supplied [`Config`].
+///
+/// `regions(input)` is `regions_with(input, &Config::default())`. The only
+/// customization today is [`Config::with_extra_unit`], which extends the F2
+/// unit allowlist; the byte-level canonicalization ([`normalize`]) is not
+/// configurable — it must stay a pure function of input for content-addressing
+/// to hold.
+pub fn regions_with(input: &str, cfg: &Config) -> Vec<Region> {
     let canonical = normalize(input);
     let lines: Vec<&str> = canonical.lines().collect();
     let mut out: Vec<Region> = Vec::new();
@@ -650,7 +705,7 @@ pub fn regions(input: &str) -> Vec<Region> {
         if let Some((level, text)) = atx_heading(line) {
             let head = format!("{} {}", "#".repeat(level), text);
             out.push(Region { kind: RegionKind::Heading, floor: Floor::F1, text: head });
-            scan_prose(&mut out, text);
+            scan_prose(&mut out, text, cfg);
             i += 1;
             continue;
         }
@@ -690,7 +745,7 @@ pub fn regions(input: &str) -> Vec<Region> {
         if let Some((_, marker, rest)) = list_marker(line) {
             let item = format!("{} {}", marker, rest);
             out.push(Region { kind: RegionKind::ListItem, floor: Floor::F1, text: item });
-            scan_prose(&mut out, rest);
+            scan_prose(&mut out, rest, cfg);
             i += 1;
             continue;
         }
@@ -714,7 +769,7 @@ pub fn regions(input: &str) -> Vec<Region> {
             j += 1;
         }
         let para = lines[i..j].join("\n");
-        scan_prose(&mut out, &para);
+        scan_prose(&mut out, &para, cfg);
         i = j;
     }
 
@@ -723,7 +778,7 @@ pub fn regions(input: &str) -> Vec<Region> {
 
 /// Split prose text into `Prose` (F1) regions interleaved with the F2
 /// `Number` / `Quantity` / `MathInline` regions found inside it.
-fn scan_prose(out: &mut Vec<Region>, text: &str) {
+fn scan_prose(out: &mut Vec<Region>, text: &str, cfg: &Config) {
     let chars: Vec<char> = text.chars().collect();
     let mut pos = 0;
     let mut prose_start = 0;
@@ -760,7 +815,7 @@ fn scan_prose(out: &mut Vec<Region>, text: &str) {
 
         // A numeric token must start at a token boundary.
         if is_numeric_start(&chars, pos) {
-            if let Some((end, region)) = parse_numeric(&chars, pos) {
+            if let Some((end, region)) = parse_numeric(&chars, pos, cfg) {
                 flush(out, &chars, prose_start, pos);
                 out.push(region);
                 pos = end;
@@ -815,7 +870,7 @@ fn is_numeric_start(chars: &[char], at: usize) -> bool {
 /// optional sign, integer/decimal mantissa, optional scientific exponent
 /// (`e`/`E`), and an optional `/` ratio of two such numbers. After the number,
 /// an optional recognized unit promotes the region to `Quantity`.
-fn parse_numeric(chars: &[char], start: usize) -> Option<(usize, Region)> {
+fn parse_numeric(chars: &[char], start: usize, cfg: &Config) -> Option<(usize, Region)> {
     let mut i = start;
     let mut approx = false;
     if matches!(chars.get(i), Some('~') | Some('≈')) {
@@ -841,7 +896,7 @@ fn parse_numeric(chars: &[char], start: usize) -> Option<(usize, Region)> {
         had_space = true;
         i += 1;
     }
-    if let Some((unit_end, unit)) = parse_unit(chars, i) {
+    if let Some((unit_end, unit)) = parse_unit(chars, i, cfg.extra_units()) {
         let body = if approx { format!("~{}", rendered) } else { rendered };
         let text = format!("{} {}", body, unit);
         return Some((unit_end, Region { kind: RegionKind::Quantity, floor: Floor::F2, text }));
@@ -905,10 +960,12 @@ fn parse_number_body(chars: &[char], start: usize) -> Option<(usize, String)> {
 }
 
 /// Recognized unit tokens. Conservative: a fixed allowlist of SI/particle-
-/// physics units and spelled-out per-fraction phrases seen in the corpus.
-/// Returns the end index and the verbatim unit spelling. A unit must end at a
-/// token boundary (not run into a following identifier char).
-fn parse_unit(chars: &[char], start: usize) -> Option<(usize, String)> {
+/// physics units and spelled-out per-fraction phrases seen in the corpus,
+/// plus any caller-supplied `extra_units` (typically domain-specific tokens
+/// like `kJ`, `Bq`, `au`). Returns the end index and the verbatim unit
+/// spelling. A unit must end at a token boundary (not run into a following
+/// identifier char). Multi-word phrases are not extensible in v0.
+fn parse_unit(chars: &[char], start: usize, extra_units: &[String]) -> Option<(usize, String)> {
     // Multi-word spelled units first (longest match).
     const PHRASES: &[&str] = &["parts per billion", "parts per million", "parts per trillion"];
     let tail: String = chars[start..].iter().collect();
@@ -918,7 +975,7 @@ fn parse_unit(chars: &[char], start: usize) -> Option<(usize, String)> {
         }
     }
     // Single-token units. Order does not matter; match is anchored + bounded.
-    const UNITS: &[&str] = &[
+    const BUILT_IN: &[&str] = &[
         "σ", "ppb", "ppm", "ppt",
         "GeV", "MeV", "keV", "eV", "TeV",
         "GHz", "MHz", "kHz", "Hz",
@@ -927,16 +984,28 @@ fn parse_unit(chars: &[char], start: usize) -> Option<(usize, String)> {
         "ms", "μs", "ns", "ps", "s",
         "K", "rad", "sr", "mol", "cd",
     ];
-    // Greedy by length to prefer `GeV` over `eV`, `km` over `m`, etc.
+    // Greedy by length across built-in + extras. A caller-supplied token that
+    // duplicates a built-in ties and loses (built-ins iterate first); a longer
+    // extra beats a shorter built-in — the expected behavior for canon.d
+    // adding, e.g., `keV` synonyms is *not* required and would be a bug.
     let mut best: Option<(usize, String)> = None;
-    for u in UNITS {
+    let mut try_unit = |u: &str| {
         let ulen = u.chars().count();
+        if ulen == 0 {
+            return;
+        }
         let cand: String = chars[start..].iter().take(ulen).collect();
-        if &cand == u && boundary_after(chars, start + ulen) {
+        if cand == u && boundary_after(chars, start + ulen) {
             if best.as_ref().is_none_or(|(_, b)| ulen > b.chars().count()) {
-                best = Some((start + ulen, (*u).to_string()));
+                best = Some((start + ulen, u.to_string()));
             }
         }
+    };
+    for u in BUILT_IN {
+        try_unit(u);
+    }
+    for u in extra_units {
+        try_unit(u);
     }
     best
 }
