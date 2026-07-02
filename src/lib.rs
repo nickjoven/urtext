@@ -36,6 +36,14 @@
 
 use unicode_normalization::UnicodeNormalization;
 
+// The floor spec as a test framework: `merge! / split! / canon! / idem!` plus
+// `region! / lift!`, floor as a literal. Declared before the modules that use
+// it so its macros are in textual scope for both `rat`'s and this crate's
+// tests. Test-only; nothing here ships in a release build.
+#[cfg(test)]
+#[macro_use]
+mod qtest;
+
 mod rat;
 pub use rat::{Rat, RatError};
 
@@ -971,103 +979,106 @@ pub fn to_rational(region: &Region) -> Option<Rat> {
 mod tests {
     use super::*;
 
-    fn idempotent(input: &str) -> String {
-        let once = normalize(input);
-        assert_eq!(once, normalize(&once), "not idempotent for: {input:?}");
-        once
+    // --- F1 prose: noise classes N1–N9 as quotient statements ---
+    //
+    // Each noise class is one shape: a `canon!` pins the representative (and,
+    // for free, its fixed-point law), a `merge!` says two spellings collapse,
+    // a `split!` says two stay distinct. The `F1` literal names the floor.
+
+    #[test]
+    fn n1_unicode_nfc() {
+        // e + combining acute and precomposed é are one class; NFC is the rep.
+        canon!(F1, "caf\u{0065}\u{0301}\n" => "café\n");
+        merge!(F1, "caf\u{0065}\u{0301}\n", "caf\u{00e9}\n");
     }
 
     #[test]
     fn n2_n3_line_endings_and_trailing_ws() {
         // One trailing space is noise; two is a CommonMark hard break (→ `\`).
-        assert_eq!(idempotent("alpha \r\nbeta\r"), "alpha beta\n");
-        assert_eq!(idempotent("alpha  \r\nbeta\r"), "alpha \\\nbeta\n");
+        canon!(F1, "alpha \r\nbeta\r" => "alpha beta\n");
+        canon!(F1, "alpha  \r\nbeta\r" => "alpha \\\nbeta\n");
+        // CRLF, CR, and LF line endings all collapse to one class.
+        merge!(F1, "a\r\nb\r", "a\nb\n");
+    }
+
+    #[test]
+    fn n4_blank_runs_and_edges() {
+        canon!(F1, "\n\n\na\n\n\n\nb\n\n\n" => "a\n\nb\n");
+        canon!(F1, "" => "");
     }
 
     #[test]
     fn n5_reflow_same_bytes_regardless_of_wrap() {
-        let narrow = "The quick\nbrown fox jumps\nover the lazy\ndog.\n";
-        let wide = "The quick brown fox jumps over the lazy dog.\n";
-        assert_eq!(idempotent(narrow), idempotent(wide));
+        // The point of N5: wrap width is not content. Narrow and wide merge.
+        merge!(F1, "The quick\nbrown fox jumps\nover the lazy\ndog.\n",
+                   "The quick brown fox jumps over the lazy dog.\n");
     }
 
     #[test]
     fn n5_hard_break_survives_reflow() {
-        let got = idempotent("line one  \nline two\n");
-        assert_eq!(got, "line one \\\nline two\n");
+        // A hard break is content, not wrap noise — it does *not* merge away.
+        canon!(F1, "line one  \nline two\n" => "line one \\\nline two\n");
+        split!(F1, "line one  \nline two\n", "line one\nline two\n");
     }
 
     #[test]
     fn n6_setext_becomes_atx() {
-        assert_eq!(idempotent("Title\n=====\n\nSub\n---\n"), "# Title\n\n## Sub\n");
-        assert_eq!(idempotent("##  Spaced   ##\n"), "## Spaced\n");
+        canon!(F1, "Title\n=====\n\nSub\n---\n" => "# Title\n\n## Sub\n");
+        canon!(F1, "##  Spaced   ##\n" => "## Spaced\n");
     }
 
     #[test]
     fn n7_bullets_and_ordered_delimiters() {
-        let got = idempotent("* one\n+ two\n  wrapped\n- three\n\n1) first\n2. second\n");
-        assert_eq!(got, "- one\n- two wrapped\n- three\n\n1. first\n2. second\n");
+        canon!(F1, "* one\n+ two\n  wrapped\n- three\n\n1) first\n2. second\n"
+            => "- one\n- two wrapped\n- three\n\n1. first\n2. second\n");
     }
 
     #[test]
     fn n8_thematic_breaks() {
-        assert_eq!(idempotent("a\n\n***\n\n_ _ _\n"), "a\n\n---\n\n---\n");
+        canon!(F1, "a\n\n***\n\n_ _ _\n" => "a\n\n---\n\n---\n");
     }
 
     #[test]
     fn n9_fences_normalize_but_content_is_verbatim() {
-        let got = idempotent("~~~~rust\nlet x  =  1;   \n~~~~\n");
-        assert_eq!(got, "```rust\nlet x  =  1;\n```\n");
+        canon!(F1, "~~~~rust\nlet x  =  1;   \n~~~~\n" => "```rust\nlet x  =  1;\n```\n");
     }
+
+    // --- F1: verbatim regions — the canonical form is a fixed point of itself.
+    // `canon!(F1, x => x)` is the honest way to say "already canonical": it
+    // pins the output *and* proves idempotence in the same line.
 
     #[test]
     fn indented_code_is_never_reflowed() {
-        let input = "para\n\n    K = 0.86196052    (fit)\n    K_lep = 0.86196057\n\nafter\n";
-        let got = idempotent(input);
+        let got = idem!(F1, "para\n\n    K = 0.86196052    (fit)\n    K_lep = 0.86196057\n\nafter\n");
         assert!(got.contains("    K = 0.86196052    (fit)\n    K_lep = 0.86196057"));
     }
 
     #[test]
     fn inline_code_interior_whitespace_is_content() {
-        let got = idempotent("see `a  b`   and    text\n");
-        assert_eq!(got, "see `a  b` and text\n");
+        canon!(F1, "see `a  b`   and    text\n" => "see `a  b` and text\n");
     }
 
     #[test]
     fn unmatched_backtick_is_literal() {
-        assert_eq!(idempotent("a ` b   c\n"), "a ` b c\n");
+        canon!(F1, "a ` b   c\n" => "a ` b c\n");
     }
 
     #[test]
     fn math_blocks_verbatim() {
-        let input = "$$\n\\sum_i  x_i\n$$\n";
-        assert_eq!(idempotent(input), input);
+        canon!(F1, "$$\n\\sum_i  x_i\n$$\n" => "$$\n\\sum_i  x_i\n$$\n");
     }
 
     #[test]
     fn frontmatter_verbatim() {
-        let input = "---\nkey: value\n---\n\nBody text\nwrapped.\n";
-        assert_eq!(idempotent(input), "---\nkey: value\n---\n\nBody text wrapped.\n");
+        canon!(F1, "---\nkey: value\n---\n\nBody text\nwrapped.\n"
+            => "---\nkey: value\n---\n\nBody text wrapped.\n");
     }
 
     #[test]
     fn tables_and_quotes_verbatim_modulo_n3() {
-        let input = "| a | b |\n|---|---|\n| 1 | 2 |  \n\n> quoted\n> lines\n";
-        let got = idempotent(input);
+        let got = idem!(F1, "| a | b |\n|---|---|\n| 1 | 2 |  \n\n> quoted\n> lines\n");
         assert!(got.contains("| 1 | 2 |\n"));
         assert!(got.contains("> quoted\n> lines\n"));
-    }
-
-    #[test]
-    fn n4_blank_runs_and_edges() {
-        assert_eq!(idempotent("\n\n\na\n\n\n\nb\n\n\n"), "a\n\nb\n");
-        assert_eq!(idempotent(""), "");
-    }
-
-    #[test]
-    fn n1_unicode_nfc() {
-        // e + combining acute vs precomposed é
-        assert_eq!(idempotent("caf\u{0065}\u{0301}\n"), "caf\u{00e9}\n");
     }
 
     #[test]
@@ -1089,43 +1100,30 @@ mod tests {
 
     #[test]
     fn region_math_display_is_verbatim_f0() {
-        let rs = regions("before\n\n$$\n\\sum_i x_i\n$$\n\nafter\n");
-        let m = first_of(&rs, RegionKind::MathDisplay);
-        assert_eq!(m.floor, Floor::F0);
-        assert_eq!(m.text, "$$\n\\sum_i x_i\n$$");
+        region!("before\n\n$$\n\\sum_i x_i\n$$\n\nafter\n", MathDisplay @ F0 => "$$\n\\sum_i x_i\n$$");
     }
 
     #[test]
     fn region_fenced_code_is_verbatim_f0() {
-        let rs = regions("```rust\nlet x  =  1;\n```\n");
-        let c = first_of(&rs, RegionKind::FencedCode);
-        assert_eq!(c.floor, Floor::F0);
-        assert_eq!(c.text, "```rust\nlet x  =  1;\n```");
+        region!("```rust\nlet x  =  1;\n```\n", FencedCode @ F0 => "```rust\nlet x  =  1;\n```");
     }
 
     #[test]
     fn region_indented_code_is_verbatim_f0() {
-        let rs = regions("para\n\n    K = 0.86  (fit)\n\nafter\n");
-        let c = first_of(&rs, RegionKind::IndentedCode);
-        assert_eq!(c.floor, Floor::F0);
-        assert_eq!(c.text, "    K = 0.86  (fit)");
+        region!("para\n\n    K = 0.86  (fit)\n\nafter\n", IndentedCode @ F0 => "    K = 0.86  (fit)");
     }
 
     #[test]
     fn region_frontmatter_table_blockquote_f0() {
-        let rs = regions("---\nk: v\n---\n\n| a | b |\n|---|---|\n\n> q\n> r\n");
-        assert_eq!(first_of(&rs, RegionKind::Frontmatter).floor, Floor::F0);
-        assert_eq!(first_of(&rs, RegionKind::Frontmatter).text, "---\nk: v\n---");
-        assert_eq!(first_of(&rs, RegionKind::Table).floor, Floor::F0);
-        assert_eq!(first_of(&rs, RegionKind::Blockquote).text, "> q\n> r");
+        let doc = "---\nk: v\n---\n\n| a | b |\n|---|---|\n\n> q\n> r\n";
+        region!(doc, Frontmatter @ F0 => "---\nk: v\n---");
+        region!(doc, Table @ F0 => "| a | b |\n|---|---|");
+        region!(doc, Blockquote @ F0 => "> q\n> r");
     }
 
     #[test]
     fn region_heading_is_f1() {
-        let rs = regions("# Title text\n");
-        let h = first_of(&rs, RegionKind::Heading);
-        assert_eq!(h.floor, Floor::F1);
-        assert_eq!(h.text, "# Title text");
+        region!("# Title text\n", Heading @ F1 => "# Title text");
     }
 
     #[test]
@@ -1137,10 +1135,7 @@ mod tests {
 
     #[test]
     fn region_thematic_break_is_f1() {
-        let rs = regions("a\n\n---\n\nb\n");
-        let t = first_of(&rs, RegionKind::ThematicBreak);
-        assert_eq!(t.floor, Floor::F1);
-        assert_eq!(t.text, "---");
+        region!("a\n\n---\n\nb\n", ThematicBreak @ F1 => "---");
     }
 
     #[test]
@@ -1157,41 +1152,30 @@ mod tests {
 
     #[test]
     fn f2_ratio_number_not_reduced() {
-        let rs = regions("the ratio 13/19 appears\n");
-        let n = first_of(&rs, RegionKind::Number);
-        assert_eq!(n.kind, RegionKind::Number);
-        assert_eq!(n.floor, Floor::F2);
-        // F2 canonicalizes spelling only; it does not reduce.
-        assert_eq!(n.text, "13/19");
+        // F2 canonicalizes spelling only; it does not reduce (that is F3).
+        region!("the ratio 13/19 appears\n", Number @ F2 => "13/19");
     }
 
     #[test]
     fn f2_scientific_exponent_canonical_lowercase_e() {
-        let rs = regions("about 2.06E-5 total\n");
-        assert_eq!(first_of(&rs, RegionKind::Number).text, "2.06e-5");
+        region!("about 2.06E-5 total\n", Number @ F2 => "2.06e-5");
     }
 
     #[test]
     fn f2_quantity_sigma_with_space() {
-        let rs = regions("consistent at 0.594 σ here\n");
-        let q = first_of(&rs, RegionKind::Quantity);
-        assert_eq!(q.floor, Floor::F2);
-        assert_eq!(q.text, "0.594 σ");
+        region!("consistent at 0.594 σ here\n", Quantity @ F2 => "0.594 σ");
     }
 
     #[test]
     fn f2_quantity_sigma_spacing_canonicalized() {
         // No space in source → one space in canonical form.
-        let rs = regions("at 7.7σ tension\n");
-        let q = first_of(&rs, RegionKind::Quantity);
-        assert_eq!(q.text, "7.7 σ");
+        region!("at 7.7σ tension\n", Quantity @ F2 => "7.7 σ");
     }
 
     #[test]
     fn f2_quantity_approx_and_spelled_unit() {
-        let rs = regions("precision of ~22 parts per billion inherited\n");
-        let q = first_of(&rs, RegionKind::Quantity);
-        assert_eq!(q.text, "~22 parts per billion");
+        region!("precision of ~22 parts per billion inherited\n",
+            Quantity @ F2 => "~22 parts per billion");
     }
 
     #[test]
@@ -1214,9 +1198,7 @@ mod tests {
 
     #[test]
     fn f2_sentence_period_not_swallowed() {
-        let rs = regions("there are 4 phases.\n");
-        let n = first_of(&rs, RegionKind::Number);
-        assert_eq!(n.text, "4");
+        region!("there are 4 phases.\n", Number @ F2 => "4");
     }
 
     #[test]
@@ -1228,10 +1210,7 @@ mod tests {
 
     #[test]
     fn f2_inline_math_is_verbatim_f0() {
-        let rs = regions("inline $x = 1/8$ math\n");
-        let m = first_of(&rs, RegionKind::MathInline);
-        assert_eq!(m.floor, Floor::F0);
-        assert_eq!(m.text, "$x = 1/8$");
+        region!("inline $x = 1/8$ math\n", MathInline @ F0 => "$x = 1/8$");
     }
 
     #[test]
@@ -1250,23 +1229,17 @@ mod tests {
 
     #[test]
     fn f3_lifts_number_region_to_reduced_rational() {
-        let rs = regions("the ratio 26/38 appears\n");
-        let n = first_of(&rs, RegionKind::Number);
-        let r = to_rational(n).expect("lifts");
-        // F2 text is the as-written spelling, unreduced.
-        assert_eq!(n.text, "26/38");
-        // F3 Rat is reduced.
-        assert_eq!(r.reduced_string(), "13/19");
+        // The lift reduces (13/19); the F2 text below it stays as written.
+        let f2_text = lift!("the ratio 26/38 appears\n", Number => "13/19");
+        assert_eq!(f2_text, "26/38");
     }
 
     #[test]
     fn f3_lift_does_not_mutate_f2_text() {
-        let rs = regions("value 24/40 here\n");
-        let n = first_of(&rs, RegionKind::Number);
-        let before = n.text.clone();
-        let _ = to_rational(n);
-        assert_eq!(n.text, before);
-        assert_eq!(n.text, "24/40");
+        // F3 is a *new* translation linked by lineage, never an edit: the F2
+        // spelling survives the lift unchanged.
+        let f2_text = lift!("value 24/40 here\n", Number => "3/5");
+        assert_eq!(f2_text, "24/40");
     }
 
     #[test]
@@ -1280,33 +1253,30 @@ mod tests {
 
     #[test]
     fn f3_lifts_bare_integer() {
-        let rs = regions("there are 246 of them\n");
-        let n = first_of(&rs, RegionKind::Number);
-        assert_eq!(to_rational(n).unwrap().reduced_string(), "246/1");
+        lift!("there are 246 of them\n", Number => "246/1");
     }
 
     #[test]
     fn f3_does_not_lift_quantity() {
         // Units are a separate F3 unit; a Quantity does not rationalize here.
-        let rs = regions("the 246 GeV scale\n");
-        let q = first_of(&rs, RegionKind::Quantity);
-        assert_eq!(to_rational(q), None);
+        no_lift!("the 246 GeV scale\n", Quantity);
     }
 
     #[test]
     fn f3_does_not_lift_approximate_number() {
-        let rs = regions("about ~22 things\n");
-        let n = first_of(&rs, RegionKind::Number);
-        assert_eq!(n.text, "~22");
-        assert_eq!(to_rational(n), None);
+        // An approximate value has no exact rational above it; the floor holds.
+        region!("about ~22 things\n", Number @ F2 => "~22");
+        no_lift!("about ~22 things\n", Number);
     }
 
-    /// The golden vector: this exact output is the cross-version contract.
-    /// If it moves, urtext's law changed and every downstream address moves.
+    /// The golden vector: the cross-version contract, and the largest single
+    /// `canon!` in the suite — one representative, pinned, proven idempotent.
+    /// If this output moves, urtext's law changed and every downstream address
+    /// moves with it.
     #[test]
     fn golden() {
-        let input = "Title\n=====\n\nThe `K_STAR`  coupling is\nwrapped   across lines.  \nHard-broken here.\n\n    code  block\n\n* item one\n  continued\n2) item two\n";
-        let expected = "# Title\n\nThe `K_STAR` coupling is wrapped across lines. \\\nHard-broken here.\n\n    code  block\n\n- item one continued\n2. item two\n";
-        assert_eq!(idempotent(input), expected);
+        canon!(F1,
+            "Title\n=====\n\nThe `K_STAR`  coupling is\nwrapped   across lines.  \nHard-broken here.\n\n    code  block\n\n* item one\n  continued\n2) item two\n"
+            => "# Title\n\nThe `K_STAR` coupling is wrapped across lines. \\\nHard-broken here.\n\n    code  block\n\n- item one continued\n2. item two\n");
     }
 }

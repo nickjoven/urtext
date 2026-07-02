@@ -254,72 +254,86 @@ impl Rat {
 mod tests {
     use super::*;
 
+    // The F3 canonicalizer, tested in the same quotient vocabulary as F1:
+    // `canon!` pins the reduced representative (and its fixed point), `merge!`
+    // says two spellings name one value, `split!` says two stay distinct. Same
+    // four shapes as a paragraph — the floor literal is the only thing that
+    // changes. (`canon_at!(F3, s)` is `Rat::parse(s).reduced_string()`.)
+
     #[test]
     fn reduces_to_lowest_terms() {
-        assert_eq!(Rat::new(2, 6).unwrap().reduced_string(), "1/3");
-        assert_eq!(Rat::new(24, 40).unwrap().reduced_string(), "3/5");
-        assert_eq!(Rat::new(13, 19).unwrap().reduced_string(), "13/19");
-        assert_eq!(Rat::new(26, 38).unwrap().reduced_string(), "13/19");
+        canon!(F3, "2/6" => "1/3");
+        canon!(F3, "24/40" => "3/5");
+        canon!(F3, "13/19" => "13/19");
+        merge!(F3, "26/38", "13/19");
     }
 
     #[test]
     fn normalizes_sign_to_positive_denominator() {
-        assert_eq!(Rat::new(-1, -2).unwrap().reduced_string(), "1/2");
-        assert_eq!(Rat::new(1, -2).unwrap().reduced_string(), "-1/2");
-        assert_eq!(Rat::new(-1, 2).unwrap().reduced_string(), "-1/2");
-        assert_eq!(Rat::new(-3, -6).unwrap(), Rat::new(1, 2).unwrap());
-    }
-
-    #[test]
-    fn zero_denominator_is_an_error() {
-        assert_eq!(Rat::new(1, 0), Err(RatError::ZeroDenominator));
-        assert_eq!(Rat::parse("1/0"), Err(RatError::ZeroDenominator));
+        canon!(F3, "-1/-2" => "1/2");
+        canon!(F3, "1/-2" => "-1/2");
+        canon!(F3, "-1/2" => "-1/2");
+        merge!(F3, "-3/-6", "1/2");
     }
 
     #[test]
     fn zero_numerator_reduces_to_zero_over_one() {
-        assert_eq!(Rat::new(0, 5).unwrap().reduced_string(), "0/1");
-        assert_eq!(Rat::new(0, -5).unwrap().reduced_string(), "0/1");
+        canon!(F3, "0/5" => "0/1");
+        merge!(F3, "0/5", "0/-5");
     }
 
     #[test]
     fn equality_is_structural_on_reduced_form() {
-        assert_eq!(Rat::new(2, 6).unwrap(), Rat::new(1, 3).unwrap());
-        assert_eq!(Rat::new(13, 19).unwrap(), Rat::new(26, 38).unwrap());
-        assert_ne!(Rat::new(1, 3).unwrap(), Rat::new(1, 4).unwrap());
+        merge!(F3, "2/6", "1/3");
+        merge!(F3, "13/19", "26/38");
+        split!(F3, "1/3", "1/4");
     }
 
     #[test]
     fn parses_integers() {
-        assert_eq!(Rat::parse("42").unwrap().reduced_string(), "42/1");
-        assert_eq!(Rat::parse("-7").unwrap().reduced_string(), "-7/1");
-        assert_eq!(Rat::parse("0").unwrap().reduced_string(), "0/1");
+        canon!(F3, "42" => "42/1");
+        canon!(F3, "-7" => "-7/1");
+        canon!(F3, "0" => "0/1");
     }
 
     #[test]
     fn parses_decimal_to_exact_rational() {
-        assert_eq!(Rat::parse("0.5").unwrap().reduced_string(), "1/2");
-        assert_eq!(Rat::parse("0.6842").unwrap().reduced_string(), "3421/5000");
-        assert_eq!(Rat::parse("-0.25").unwrap().reduced_string(), "-1/4");
-        assert_eq!(Rat::parse("2.5").unwrap().reduced_string(), "5/2");
+        canon!(F3, "0.5" => "1/2");
+        canon!(F3, "0.6842" => "3421/5000");
+        canon!(F3, "-0.25" => "-1/4");
+        canon!(F3, "2.5" => "5/2");
     }
 
     #[test]
     fn parses_scientific_to_exact_rational() {
         // 2.06e-5 = 206/10000000 = 103/5000000.
-        assert_eq!(Rat::parse("2.06e-5").unwrap().reduced_string(), "103/5000000");
-        assert_eq!(Rat::parse("1.5e3").unwrap().reduced_string(), "1500/1");
-        assert_eq!(Rat::parse("1E2").unwrap().reduced_string(), "100/1");
-        assert_eq!(Rat::parse("5e-1").unwrap().reduced_string(), "1/2");
+        canon!(F3, "2.06e-5" => "103/5000000");
+        canon!(F3, "1.5e3" => "1500/1");
+        canon!(F3, "1E2" => "100/1");
+        canon!(F3, "5e-1" => "1/2");
+        // Refuse-to-round: declared-precision spellings that name different
+        // exact values do not merge.
+        split!(F3, "5e-1", "5e-2");
     }
 
     #[test]
     fn parses_ratio() {
-        assert_eq!(Rat::parse("13/19").unwrap().reduced_string(), "13/19");
-        assert_eq!(Rat::parse("26/38").unwrap().reduced_string(), "13/19");
-        assert_eq!(Rat::parse("24/40").unwrap().reduced_string(), "3/5");
+        canon!(F3, "13/19" => "13/19");
+        merge!(F3, "26/38", "13/19");
+        canon!(F3, "24/40" => "3/5");
         // Ratio of non-integers reduces correctly: (1/2)/(1/4) = 2.
-        assert_eq!(Rat::parse("0.5/0.25").unwrap().reduced_string(), "2/1");
+        canon!(F3, "0.5/0.25" => "2/1");
+    }
+
+    // --- Beyond the quotient: totality and operations. These are not
+    // class-membership statements, so they stay in plain `assert_*` form: the
+    // canonicalizer is *partial* (it rejects non-forms) and `Rat` supports
+    // exact arithmetic, neither of which the four quotient shapes can express.
+
+    #[test]
+    fn zero_denominator_is_an_error() {
+        assert_eq!(Rat::new(1, 0), Err(RatError::ZeroDenominator));
+        assert_eq!(Rat::parse("1/0"), Err(RatError::ZeroDenominator));
     }
 
     #[test]
