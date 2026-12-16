@@ -36,8 +36,7 @@ jobs:
       - name: Build wasm and assemble demo.html
         working-directory: web
         run: |
-          cargo build --release --target wasm32-unknown-unknown
-          python3 build.py
+          make build   # remaps build paths; see web/Makefile
       - uses: actions/upload-artifact@v4
         with:
           name: urtext-demo

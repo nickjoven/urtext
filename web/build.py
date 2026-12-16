@@ -7,6 +7,7 @@ bytes, so the file opens from file:// on desktop or mobile. Re-run after
 """
 import base64
 import pathlib
+import re
 import sys
 
 ROOT = pathlib.Path(__file__).parent
@@ -16,7 +17,19 @@ OUT = ROOT / "demo.html"
 if not WASM.exists():
     sys.exit(f"missing {WASM}; build the wasm first")
 
-b64 = base64.b64encode(WASM.read_bytes()).decode()
+wasm = WASM.read_bytes()
+
+# The page is committed and published, and base64 hides its contents from
+# every text scan. Refuse a wasm that still names the machine it was built on
+# (build with `make build`, which passes --remap-path-prefix).
+leak = re.search(rb"/(?:home|Users)/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\", wasm)
+if leak:
+    sys.exit(
+        f"{WASM.name} embeds an absolute build path ({leak.group(0).decode()}...); "
+        "rebuild with `make build` so the paths are remapped"
+    )
+
+b64 = base64.b64encode(wasm).decode()
 
 TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en">
