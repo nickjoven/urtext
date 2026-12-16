@@ -2,11 +2,14 @@
 """Inline the release wasm into a single self-contained demo.html.
 
 No bundler, no server: the .wasm is base64-embedded and instantiated from
-bytes, so the file opens from file:// on desktop or mobile. Re-run after
-`cargo build --release --target wasm32-unknown-unknown`.
+bytes, so the file opens from file:// on desktop or mobile. Run it through
+`make build`, which builds the wasm with its source paths remapped; a wasm
+that still names the directory it was built in is refused.
 """
 import base64
+import os
 import pathlib
+import re
 import sys
 
 ROOT = pathlib.Path(__file__).parent
@@ -16,7 +19,23 @@ OUT = ROOT / "demo.html"
 if not WASM.exists():
     sys.exit(f"missing {WASM}; build the wasm first")
 
-b64 = base64.b64encode(WASM.read_bytes()).decode()
+wasm = WASM.read_bytes()
+
+# The page is committed and published, and base64 hides its contents from
+# every text scan. Refuse a wasm that still names the machine it was built on
+# (build with `make build`, which passes --remap-path-prefix).
+roots = [str(ROOT.resolve().parent), os.environ.get("CARGO_HOME") or str(pathlib.Path.home() / ".cargo")]
+leak = next((r for r in roots if r.encode() in wasm), None)
+if leak is None:
+    m = re.search(rb"/(?:home|Users)/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\", wasm)
+    leak = m.group(0).decode() if m else None
+if leak:
+    sys.exit(
+        f"{WASM.name} embeds an absolute build path ({leak}...); "
+        "rebuild with `make build` so the paths are remapped"
+    )
+
+b64 = base64.b64encode(wasm).decode()
 
 TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en">
@@ -115,7 +134,7 @@ TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <footer>urtext-web · wasm built from /home/user/code/urtext</footer>
+  <footer>urtext-web · wasm built from the urtext repository</footer>
 </div>
 
 <script>

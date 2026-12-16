@@ -31,8 +31,7 @@ jobs:
       - name: Build demo into site root
         working-directory: web
         run: |
-          cargo build --release --target wasm32-unknown-unknown
-          python3 build.py
+          make build   # remaps build paths; see web/Makefile
           mkdir -p "$GITHUB_WORKSPACE/_site"
           cp demo.html "$GITHUB_WORKSPACE/_site/index.html"
       - uses: actions/configure-pages@v5

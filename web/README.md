@@ -11,9 +11,13 @@ C-ABI in `src/lib.rs`.
 
 ```
 rustup target add wasm32-unknown-unknown      # once
-cargo build --release --target wasm32-unknown-unknown
-python3 build.py                              # writes demo.html
+make build                                    # builds the wasm, writes demo.html
 ```
+
+Use `make build`, not a bare `cargo build`: rustc bakes absolute source paths
+into the wasm, and the page is committed and published. The Makefile passes
+`--remap-path-prefix` for the checkout and the cargo home, and `build.py`
+refuses a wasm that still contains a build path.
 
 Open `demo.html` in any browser. Two tabs: exact-rational evaluator
 (reduction, exact decimal expansion with the repeating block, f64 contrast)
