@@ -115,7 +115,7 @@ TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <footer>urtext-web · wasm built from /home/nick/code/urtext</footer>
+  <footer>urtext-web · wasm built from the urtext repository</footer>
 </div>
 
 <script>
